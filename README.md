@@ -1,6 +1,6 @@
 # BrizLabs Micro String Lights (Home Assistant, local Bluetooth)
 
-Custom integration v0.3.0, for BrizLabs RY micro string lights over BLE via BlueZ. No cloud.
+Custom integration v0.4.0, for BrizLabs RY micro string lights over BLE through Home Assistant's Bluetooth integration (a local adapter or ESPHome Bluetooth proxies). No cloud.
 
 **Status:** v0.3.0. Automated tests use a fake device (242 tests). Behaviour was verified against real hardware by the author; scene names are provisional (see below). Unofficial, not affiliated with BrizLabs or Tuya.
 
@@ -14,7 +14,11 @@ Requires [HACS](https://www.hacs.dev/). This repository is **not** in the HACS d
 2. Repository: `https://github.com/tgmstudios/brizlabs-ha`, Type: **Integration**, then **Add**.
 3. Find **BrizLabs Micro String Lights** in HACS, **Download**, and restart Home Assistant.
 4. Settings → Devices & services → **Add integration** → BrizLabs Micro String Lights.
-Requires a Bluetooth adapter reachable by BlueZ and `bleak`. Declared Home Assistant minimum (`hacs.json`) is 2026.8.2, the only version it was tested on.
+Requires Home Assistant's Bluetooth integration with at least one **connectable** scanner in range of the lights: a local adapter, or an ESPHome Bluetooth proxy with active connections enabled. The integration holds a connection open, so each set of lights uses one proxy connection slot (ESPHome proxies have 3 by default). Close the BrizLabs phone app while Home Assistant connects; the lights accept one Bluetooth connection at a time.
+
+The address asked for during setup is the lights' **Bluetooth** address. The MAC shown in the BrizLabs app's Network Information is the Wi-Fi address, which can differ. Find the Bluetooth address in Settings → Devices & services → Bluetooth → Advertisement monitor (devices named `RY`).
+
+Declared Home Assistant minimum (`hacs.json`) is 2026.8.2, the only version it was tested on.
 
 ### Manual
 Copy `custom_components/brizlabs` into your Home Assistant `config/custom_components/` directory, restart, then add the integration.
@@ -39,7 +43,7 @@ Scene names come from the app's tile labels, mapped to scene IDs by the **order 
 
 ## Known limits
 - Names may change in later versions, which would change effect names in automations.
-- Tests use a fake device and synthetic fixtures; run with `pip install pytest pytest-asyncio homeassistant bleak` then `python -m pytest`.
+- Tests use a fake device and synthetic fixtures; install the pinned packages from `.github/workflows/tests.yml`, then `python -m pytest`.
 
 ## License
 No license file is included and none has been chosen; visibility of this repository alone does not grant reuse rights.
