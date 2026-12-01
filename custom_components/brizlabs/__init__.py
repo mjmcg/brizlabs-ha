@@ -6,10 +6,8 @@ import time
 import uuid
 
 import voluptuous as vol
-from bleak.backends.bluezdbus.client import BleakClientBlueZDBus
-from bleak.backends.device import BLEDevice
-from bleak.backends.bluezdbus.scanner import BleakScannerBlueZDBus
-from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 
 from . import scenes
@@ -32,7 +30,6 @@ SET_SCENE_SCHEMA = vol.Schema({
     vol.Optional("brightness"): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
     vol.Optional("direction"): vol.In(scenes.DIRECTION_OPTIONS),
 })
-SCAN_LOCK = asyncio.Lock()
 
 
 async def async_setup(hass, config):
@@ -77,6 +74,10 @@ async def async_setup(hass, config):
     return True
 
 
+class DeviceNotFound(Exception):
+    """No connectable adapter or proxy has seen the lights' advertisements."""
+
+
 class BrizlabsDevice:
     def __init__(self, hass: HomeAssistant, address: str):
         self.hass = hass
@@ -90,6 +91,7 @@ class BrizlabsDevice:
         self.lock = asyncio.Lock()
         self.task = None
         self.stop = asyncio.Event()
+        self.last_error = None
 
     def subscribe(self, callback):
         self.listeners.add(callback)
@@ -118,40 +120,27 @@ class BrizlabsDevice:
     async def run(self):
         while not self.stop.is_set():
             client = None
-            scanner = None
             try:
-                path = "/org/bluez/hci0/dev_" + self.address.replace(":", "_")
-                known = BLEDevice(self.address, "RY", {"path": path, "props": {}})
-                client = BleakClientBlueZDBus(known, bluez={}, timeout=25)
-                try:
-                    await client.connect(pair=False)
-                except BleakError as exc:
-                    if "not found" not in str(exc):
-                        raise
-                    async with SCAN_LOCK:
-                        found = asyncio.Event()
-                        discovered = None
-
-                        def on_advertisement(ble_device, _advertisement):
-                            nonlocal discovered
-                            if ble_device.address.upper() == self.address:
-                                discovered = ble_device
-                                found.set()
-
-                        scanner = BleakScannerBlueZDBus(on_advertisement, None, "active", bluez={})
-                        await scanner.start()
-                        await asyncio.wait_for(found.wait(), timeout=20)
-                        client = BleakClientBlueZDBus(discovered, bluez={}, timeout=25)
-                        await client.connect(pair=False)
-                        await scanner.stop()
-                        scanner = None
+                # Home Assistant's Bluetooth manager picks the best connectable
+                # path to the lights: a local adapter or an ESPHome proxy.
+                ble_device = bluetooth.async_ble_device_from_address(
+                    self.hass, self.address, connectable=True)
+                if ble_device is None:
+                    raise DeviceNotFound(
+                        "not seen by any connectable Bluetooth adapter or proxy")
+                client = await establish_connection(
+                    BleakClientWithServiceCache, ble_device, self.address,
+                    max_attempts=3,
+                    ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
+                        self.hass, self.address, connectable=True) or ble_device)
                 self.client = client
                 self.decoder = Decoder()
                 self.write_char = client.services.get_characteristic(WRITE_UUID)
                 notify_char = client.services.get_characteristic(NOTIFY_UUID)
                 if not self.write_char or not notify_char:
                     raise RuntimeError("BrizLabs GATT characteristics are missing")
-                await client.start_notify(notify_char, lambda data: self.notification(None, data), bluez={})
+                await client.start_notify(notify_char, self.notification)
+                self.last_error = None
                 self.available = True
                 self.update()
                 await self.get()
@@ -163,13 +152,13 @@ class BrizlabsDevice:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                _LOGGER.warning("BrizLabs %s connection: %s", self.address, exc, exc_info=True)
+                # Retries every 10 s; log a repeated failure only once.
+                message = str(exc)
+                if message != self.last_error:
+                    self.last_error = message
+                    _LOGGER.warning("BrizLabs %s connection: %s", self.address, message,
+                                    exc_info=not isinstance(exc, DeviceNotFound))
             finally:
-                if scanner:
-                    try:
-                        await scanner.stop()
-                    except Exception:
-                        pass
                 self.available = False
                 self.client = None
                 self.write_char = None
