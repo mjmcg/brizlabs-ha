@@ -1,11 +1,28 @@
-"""Framing observed on the BrizLabs RY Bluetooth GATT service."""
+"""Framing observed on the BrizLabs RY Bluetooth GATT service.
+
+A message is JSON split into frames:
+    0xFF | 0x01 | index (2) | total (2) | length (2) | size (1) | chunk | checksum
+The checksum is the low byte of the sum of everything from 0x01 to the
+end of the chunk. The 10 framing bytes are counted in FRAME_OVERHEAD.
+"""
 
 import json
 
+MAX_CHUNK = 118
+FRAME_OVERHEAD = 10
+ATT_OVERHEAD = 3
 
-def encode(message: dict) -> list[bytes]:
+
+def chunk_size_for_mtu(mtu: int | None) -> int:
+    """Largest chunk whose whole frame fits in one ATT write/notification."""
+    if not mtu:
+        return MAX_CHUNK
+    return max(1, min(MAX_CHUNK, mtu - ATT_OVERHEAD - FRAME_OVERHEAD))
+
+
+def encode(message: dict, chunk_size: int = MAX_CHUNK) -> list[bytes]:
     payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode()
-    chunks = [payload[i:i + 118] for i in range(0, len(payload), 118)]
+    chunks = [payload[i:i + chunk_size] for i in range(0, len(payload), chunk_size)]
     packets = []
     for index, chunk in enumerate(chunks):
         body = (b"\x01" + index.to_bytes(2, "big") + len(chunks).to_bytes(2, "big")
@@ -15,21 +32,49 @@ def encode(message: dict) -> list[bytes]:
 
 
 class Decoder:
+    """Rebuilds messages from notifications.
+
+    With a small MTU the lights split a frame across several notifications,
+    so incoming bytes are buffered and frames are cut out of the stream.
+    """
+
     def __init__(self):
+        self.buffer = bytearray()
         self.parts = {}
         self.total = 0
         self.length = 0
 
-    def feed(self, packet: bytes) -> dict | None:
-        if len(packet) < 10 or packet[0] != 255 or packet[1] != 1:
-            return None
-        if sum(packet[1:-1]) & 255 != packet[-1]:
-            return None
+    def feed(self, data: bytes) -> list[dict]:
+        self.buffer += data
+        messages = []
+        while True:
+            start = self.buffer.find(b"\xff\x01")
+            if start < 0:
+                # Keep a trailing 0xFF: it may start a frame in the next notification.
+                keep = b"\xff" if self.buffer.endswith(b"\xff") else b""
+                self.buffer = bytearray(keep)
+                return messages
+            del self.buffer[:start]
+            if len(self.buffer) < FRAME_OVERHEAD:
+                return messages
+            frame_length = self.buffer[8] + FRAME_OVERHEAD
+            if len(self.buffer) < frame_length:
+                return messages
+            frame = bytes(self.buffer[:frame_length])
+            if sum(frame[1:-1]) & 255 != frame[-1]:
+                # Not a real frame boundary: skip this 0xFF and resynchronise.
+                del self.buffer[:1]
+                continue
+            del self.buffer[:frame_length]
+            message = self._frame(frame)
+            if isinstance(message, dict):
+                messages.append(message)
+
+    def _frame(self, packet: bytes) -> dict | None:
         index = int.from_bytes(packet[2:4], "big")
         total = int.from_bytes(packet[4:6], "big")
         length = int.from_bytes(packet[6:8], "big")
-        size = packet[8]
-        if total < 1 or total > 100 or index >= total or len(packet) != size + 10:
+        if total < 1 or total > 100 or index >= total:
             return None
         if index == 0:
             self.parts = {}

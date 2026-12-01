@@ -78,6 +78,20 @@ async def test_connects_through_home_assistant_bluetooth(monkeypatch):
     assert client.disconnects == 1
 
 
+async def test_small_mtu_connection_writes_fit_in_20_bytes(monkeypatch):
+    client = FakeClient()
+    client.mtu_size = 23
+    patch_bluetooth(monkeypatch, SimpleNamespace(address=ADDRESS), client)
+    device = integ.BrizlabsDevice(SimpleNamespace(), ADDRESS)
+    task = asyncio.ensure_future(device.run())
+    await wait_for(lambda: device.available and client.writes)
+    await device.send({"switch_led": True})
+    device.stop.set()
+    await task
+    assert len(client.writes) > 2
+    assert all(len(data) <= 20 for _, data in client.writes)
+
+
 async def test_waits_quietly_when_no_adapter_or_proxy_sees_the_lights(monkeypatch, caplog):
     patch_bluetooth(monkeypatch, None)
     device = integ.BrizlabsDevice(SimpleNamespace(), ADDRESS)

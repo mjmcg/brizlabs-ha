@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 
 from . import scenes
 from .const import DOMAIN, NOTIFY_UUID, WRITE_UUID
-from .protocol import Decoder, encode
+from .protocol import MAX_CHUNK, Decoder, chunk_size_for_mtu, encode
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["light", "number", "select"]
@@ -92,6 +92,7 @@ class BrizlabsDevice:
         self.task = None
         self.stop = asyncio.Event()
         self.last_error = None
+        self.chunk_size = MAX_CHUNK
 
     def subscribe(self, callback):
         self.listeners.add(callback)
@@ -102,18 +103,19 @@ class BrizlabsDevice:
             callback()
 
     def notification(self, _sender, data):
-        message = self.decoder.feed(bytes(data))
-        if not isinstance(message, dict):
-            return
-        if message.get("type") not in ("thing.property.report", "thing.property.get.response"):
-            return
+        data = bytes(data)
+        _LOGGER.debug("BrizLabs %s notify %s", self.address, data.hex())
         changed = False
-        for key, value in message.get("data", {}).items():
-            if isinstance(value, dict) and "value" in value:
-                value = value["value"]
-            if self.values.get(key) != value:
-                self.values[key] = value
-                changed = True
+        for message in self.decoder.feed(data):
+            _LOGGER.debug("BrizLabs %s message %s", self.address, message)
+            if message.get("type") not in ("thing.property.report", "thing.property.get.response"):
+                continue
+            for key, value in message.get("data", {}).items():
+                if isinstance(value, dict) and "value" in value:
+                    value = value["value"]
+                if self.values.get(key) != value:
+                    self.values[key] = value
+                    changed = True
         if changed:
             self.update()
 
@@ -135,6 +137,11 @@ class BrizlabsDevice:
                         self.hass, self.address, connectable=True) or ble_device)
                 self.client = client
                 self.decoder = Decoder()
+                # ESPHome proxies often connect at the default MTU of 23 (20-byte
+                # writes), so frames are sized to fit one write each.
+                self.chunk_size = chunk_size_for_mtu(getattr(client, "mtu_size", None))
+                _LOGGER.debug("BrizLabs %s connected, mtu=%s chunk=%s", self.address,
+                              getattr(client, "mtu_size", None), self.chunk_size)
                 self.write_char = client.services.get_characteristic(WRITE_UUID)
                 notify_char = client.services.get_characteristic(NOTIFY_UUID)
                 if not self.write_char or not notify_char:
@@ -184,7 +191,8 @@ class BrizlabsDevice:
             "type": "thing.property.set" if properties is not None else "thing.property.get",
         }
         async with self.lock:
-            for packet in encode(message):
+            for packet in encode(message, self.chunk_size):
+                _LOGGER.debug("BrizLabs %s write %s", self.address, packet.hex())
                 await self.client.write_gatt_char(self.write_char, packet, response=True)
                 await asyncio.sleep(0.03)
 
