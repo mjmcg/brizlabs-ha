@@ -57,3 +57,16 @@ def test_header_split_between_notifications():
     decoder = Decoder()
     assert decoder.feed(frames[:1]) == []  # lone 0xFF is kept
     assert decoder.feed(frames[1:]) == [{"a": 1}]
+
+
+def test_checksum_without_the_0x01_byte_is_accepted():
+    # Acknowledgements from real lights sum from index 2, not from the 0x01.
+    frame = bytearray(encode({"code": 0, "msg": "switch_led"})[0])
+    frame[-1] = sum(frame[2:-1]) & 255
+    assert Decoder().feed(bytes(frame)) == [{"code": 0, "msg": "switch_led"}]
+
+
+def test_wrong_checksum_is_still_rejected():
+    frame = bytearray(encode({"a": 1})[0])
+    frame[-1] = (frame[-1] + 7) & 255
+    assert Decoder().feed(bytes(frame)) == []

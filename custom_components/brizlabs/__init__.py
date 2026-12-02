@@ -93,6 +93,7 @@ class BrizlabsDevice:
         self.stop = asyncio.Event()
         self.last_error = None
         self.chunk_size = chunk_size_for_mtu(DEFAULT_MTU)
+        self.pending = []  # sets awaiting an acknowledgement, oldest first
 
     def subscribe(self, callback):
         self.listeners.add(callback)
@@ -108,6 +109,9 @@ class BrizlabsDevice:
         changed = False
         for message in self.decoder.feed(data):
             _LOGGER.debug("BrizLabs %s message %s", self.address, message)
+            if "type" not in message and "code" in message:
+                changed |= self._acknowledged(message)
+                continue
             if message.get("type") not in ("thing.property.report", "thing.property.get.response"):
                 continue
             for key, value in message.get("data", {}).items():
@@ -118,6 +122,29 @@ class BrizlabsDevice:
                     changed = True
         if changed:
             self.update()
+
+    def _acknowledged(self, message) -> bool:
+        """Apply a set the lights acknowledged.
+
+        Some lights answer a set with only {"code": 0, "msg": "<property>", ...}
+        instead of a property report, so the sent values become the state.
+        """
+        if not self.pending:
+            return False
+        named = message.get("msg")
+        if message.get("code") == 0 and isinstance(named, str) and named and not any(
+                part.strip() in self.pending[0] for part in named.split(",")):
+            return False  # names no property of the oldest set: not its answer
+        properties = self.pending.pop(0)
+        if message.get("code") != 0:
+            _LOGGER.warning("BrizLabs %s rejected %s: %s", self.address, properties, message)
+            return False
+        changed = False
+        for key, value in properties.items():
+            if self.values.get(key) != value:
+                self.values[key] = value
+                changed = True
+        return changed
 
     async def run(self):
         while not self.stop.is_set():
@@ -137,6 +164,7 @@ class BrizlabsDevice:
                         self.hass, self.address, connectable=True) or ble_device)
                 self.client = client
                 self.decoder = Decoder()
+                self.pending = []
                 # Frames are always sized for the default MTU of 23 (20-byte
                 # writes), which every link supports. Through an ESPHome proxy,
                 # mtu_size can be a cached value from an earlier connection
@@ -194,10 +222,19 @@ class BrizlabsDevice:
             "type": "thing.property.set" if properties is not None else "thing.property.get",
         }
         async with self.lock:
-            for packet in encode(message, self.chunk_size):
-                _LOGGER.debug("BrizLabs %s write %s", self.address, packet.hex())
-                await self.client.write_gatt_char(self.write_char, packet, response=True)
-                await asyncio.sleep(0.03)
+            entry = None
+            if properties is not None:
+                entry = dict(properties)
+                self.pending = self.pending[-4:] + [entry]
+            try:
+                for packet in encode(message, self.chunk_size):
+                    _LOGGER.debug("BrizLabs %s write %s", self.address, packet.hex())
+                    await self.client.write_gatt_char(self.write_char, packet, response=True)
+                    await asyncio.sleep(0.03)
+            except Exception:
+                if entry is not None and entry in self.pending:
+                    self.pending.remove(entry)
+                raise
 
     async def get(self):
         await self.send()
