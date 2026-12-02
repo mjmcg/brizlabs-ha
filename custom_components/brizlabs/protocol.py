@@ -3,7 +3,7 @@
 A message is JSON split into frames:
     0xFF | 0x01 | index (2) | total (2) | length (2) | size (1) | chunk | checksum
 The checksum is the low byte of the sum of everything from 0x01 to the
-end of the chunk. The 10 framing bytes are counted in FRAME_OVERHEAD.
+end of the chunk; frames from the lights may leave the 0x01 out of the sum. The 10 framing bytes are counted in FRAME_OVERHEAD.
 """
 
 import json
@@ -30,6 +30,15 @@ def encode(message: dict, chunk_size: int = MAX_CHUNK) -> list[bytes]:
                 + len(payload).to_bytes(2, "big") + bytes([len(chunk)]) + chunk)
         packets.append(b"\xff" + body + bytes([sum(body) & 255]))
     return packets
+
+
+def valid_checksum(frame: bytes) -> bool:
+    """Accept both checksum forms seen from the lights.
+
+    encode() sums from the 0x01 byte; acknowledgements captured from real
+    lights sum from the byte after it (index 2).
+    """
+    return frame[-1] in (sum(frame[1:-1]) & 255, sum(frame[2:-1]) & 255)
 
 
 class Decoder:
@@ -62,7 +71,7 @@ class Decoder:
             if len(self.buffer) < frame_length:
                 return messages
             frame = bytes(self.buffer[:frame_length])
-            if sum(frame[1:-1]) & 255 != frame[-1]:
+            if not valid_checksum(frame):
                 # Not a real frame boundary: skip this 0xFF and resynchronise.
                 del self.buffer[:1]
                 continue
