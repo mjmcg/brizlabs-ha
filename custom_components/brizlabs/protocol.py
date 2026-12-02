@@ -9,6 +9,7 @@ end of the chunk. The 10 framing bytes are counted in FRAME_OVERHEAD.
 import json
 
 MAX_CHUNK = 118
+DEFAULT_MTU = 23
 FRAME_OVERHEAD = 10
 ATT_OVERHEAD = 3
 
