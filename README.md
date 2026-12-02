@@ -14,7 +14,7 @@ Requires [HACS](https://www.hacs.dev/). This repository is **not** in the HACS d
 2. Repository: `https://github.com/tgmstudios/brizlabs-ha`, Type: **Integration**, then **Add**.
 3. Find **BrizLabs Micro String Lights** in HACS, **Download**, and restart Home Assistant.
 4. Settings → Devices & services → **Add integration** → BrizLabs Micro String Lights.
-Requires Home Assistant's Bluetooth integration with at least one **connectable** scanner in range of the lights: a local adapter, or an ESPHome Bluetooth proxy with active connections enabled. The integration holds a connection open, so each set of lights uses one proxy connection slot (ESPHome proxies have 3 by default). Close the BrizLabs phone app while Home Assistant connects; the lights accept one Bluetooth connection at a time.
+Requires Home Assistant's Bluetooth integration with at least one **connectable** scanner in range of the lights: a local adapter, or an ESPHome Bluetooth proxy with active connections enabled. The integration connects only while it sends a command and disconnects after 60 seconds without one, so sets share a proxy's connection slots (ESPHome proxies have 3 by default) instead of each holding one. Close the BrizLabs phone app while Home Assistant connects; the lights accept one Bluetooth connection at a time.
 
 The address asked for during setup is the lights' **Bluetooth** address. The MAC shown in the BrizLabs app's Network Information is the Wi-Fi address, which can differ. Find the Bluetooth address in Settings → Devices & services → Bluetooth → Advertisement monitor (devices named `RY`).
 
