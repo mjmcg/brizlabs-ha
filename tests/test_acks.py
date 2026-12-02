@@ -3,6 +3,8 @@
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 import custom_components.brizlabs as integ
 from custom_components.brizlabs.const import WRITE_UUID
 from custom_components.brizlabs.protocol import encode
@@ -102,17 +104,18 @@ async def test_get_is_not_pending_and_changes_nothing():
     assert device.pending == [] and device.values == {} and not updates
 
 
-async def test_failed_write_leaves_state_and_pending_unchanged():
+async def test_failed_write_leaves_state_and_pending_unchanged(monkeypatch):
     device, updates = connected_device()
 
     async def fail(char, data, response=True):
         raise OSError("link lost")
 
     device.client.write_gatt_char = fail
-    try:
+    # The retry finds the lights out of range.
+    monkeypatch.setattr(integ.bluetooth, "async_ble_device_from_address",
+                        lambda hass, address, connectable=True: None)
+    with pytest.raises(ConnectionError):
         await device.send({"switch_led": True})
-    except OSError:
-        pass
     assert device.pending == [] and device.values == {} and not updates
 
 

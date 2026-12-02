@@ -16,6 +16,8 @@ from .protocol import DEFAULT_MTU, Decoder, chunk_size_for_mtu, encode
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["light", "number", "select"]
+IDLE_DISCONNECT = 60  # seconds a link stays open after the last command
+PRESENCE_INTERVAL = 10  # seconds between checks that a proxy still sees the lights
 
 _COLOUR_SCHEMA = vol.Schema({
     vol.Required("hue"): vol.All(vol.Coerce(float), vol.Range(min=0, max=360)),
@@ -94,6 +96,9 @@ class BrizlabsDevice:
         self.last_error = None
         self.chunk_size = chunk_size_for_mtu(DEFAULT_MTU)
         self.pending = []  # sets awaiting an acknowledgement, oldest first
+        self.idle_timeout = IDLE_DISCONNECT
+        self.idle_handle = None
+        self.idle_task = None
 
     def subscribe(self, callback):
         self.listeners.add(callback)
@@ -143,75 +148,121 @@ class BrizlabsDevice:
             _LOGGER.warning("BrizLabs %s rejected %s: %s", self.address, properties, message)
         return False
 
+    def _ble_device(self):
+        # Home Assistant's Bluetooth manager picks the best connectable path
+        # to the lights: a local adapter or an ESPHome proxy.
+        return bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
+
+    @property
+    def connected(self) -> bool:
+        return self.client is not None and self.client.is_connected
+
     async def run(self):
-        while not self.stop.is_set():
-            client = None
-            try:
-                # Home Assistant's Bluetooth manager picks the best connectable
-                # path to the lights: a local adapter or an ESPHome proxy.
-                ble_device = bluetooth.async_ble_device_from_address(
-                    self.hass, self.address, connectable=True)
-                if ble_device is None:
-                    raise DeviceNotFound(
-                        "not seen by any connectable Bluetooth adapter or proxy")
-                client = await establish_connection(
-                    BleakClientWithServiceCache, ble_device, self.address,
-                    max_attempts=3,
-                    ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
-                        self.hass, self.address, connectable=True) or ble_device)
-                self.client = client
-                self.decoder = Decoder()
-                self.pending = []
-                # Frames are always sized for the default MTU of 23 (20-byte
-                # writes), which every link supports. Through an ESPHome proxy,
-                # mtu_size can be a cached value from an earlier connection
-                # (150) while the current link runs at 23; an oversized write
-                # then fails with GATT error 133 and the link drops.
-                self.chunk_size = chunk_size_for_mtu(DEFAULT_MTU)
-                _LOGGER.debug("BrizLabs %s connected, reported mtu=%s chunk=%s", self.address,
-                              getattr(client, "mtu_size", None), self.chunk_size)
-                self.write_char = client.services.get_characteristic(WRITE_UUID)
-                notify_char = client.services.get_characteristic(NOTIFY_UUID)
-                if not self.write_char or not notify_char:
-                    raise RuntimeError("BrizLabs GATT characteristics are missing")
-                await client.start_notify(notify_char, self.notification)
-                self.last_error = None
-                self.available = True
-                self.update()
-                await self.get()
-                while client.is_connected and not self.stop.is_set():
-                    try:
-                        await asyncio.wait_for(self.stop.wait(), timeout=5)
-                    except asyncio.TimeoutError:
-                        pass
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                # Retries every 10 s; log a repeated failure only once.
-                message = str(exc)
-                if message != self.last_error:
-                    self.last_error = message
-                    _LOGGER.warning("BrizLabs %s connection: %s", self.address, message,
-                                    exc_info=not isinstance(exc, DeviceNotFound))
-            finally:
-                self.available = False
-                self.client = None
-                self.write_char = None
-                self.update()
-                if client and client.is_connected:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
-            if not self.stop.is_set():
+        """Keep availability in step with whether a connectable scanner sees the lights.
+
+        The lights are only connected while a command is being sent (see
+        send()). An ESP32 proxy shares one radio between Wi-Fi, scanning and
+        every open link, and holding a link to each set permanently made the
+        links fail with GATT errors 17 and 133.
+        """
+        try:
+            while not self.stop.is_set():
+                available = self.connected or self._ble_device() is not None
+                if available != self.available:
+                    self.available = available
+                    if not available:
+                        _LOGGER.warning("BrizLabs %s: not seen by any connectable "
+                                        "Bluetooth adapter or proxy", self.address)
+                    self.update()
                 try:
-                    await asyncio.wait_for(self.stop.wait(), timeout=10)
+                    await asyncio.wait_for(self.stop.wait(), timeout=PRESENCE_INTERVAL)
                 except asyncio.TimeoutError:
                     pass
+        finally:
+            self._cancel_idle()
+            async with self.lock:
+                await self._disconnect()
+            self.available = False
+            self.update()
+
+    async def _connect(self):
+        ble_device = self._ble_device()
+        if ble_device is None:
+            raise DeviceNotFound(
+                f"BrizLabs {self.address} is not seen by any connectable Bluetooth adapter or proxy")
+        client = await establish_connection(
+            BleakClientWithServiceCache, ble_device, self.address,
+            max_attempts=3,
+            ble_device_callback=lambda: self._ble_device() or ble_device)
+        try:
+            write_char = client.services.get_characteristic(WRITE_UUID)
+            notify_char = client.services.get_characteristic(NOTIFY_UUID)
+            if not write_char or not notify_char:
+                raise RuntimeError("BrizLabs GATT characteristics are missing")
+            self.decoder = Decoder()
+            self.pending = []
+            try:
+                # Notifications only carry acknowledgements (state is applied
+                # on write), so a failure here does not stop the write.
+                await client.start_notify(notify_char, self.notification)
+            except Exception as exc:
+                if not client.is_connected:
+                    raise
+                _LOGGER.debug("BrizLabs %s notifications unavailable: %s", self.address, exc)
+        except BaseException:
+            await self._close(client)
+            raise
+        self.client = client
+        self.write_char = write_char
+        # Frames are always sized for the default MTU of 23 (20-byte writes),
+        # which every link supports. Through an ESPHome proxy, mtu_size can be
+        # a cached value from an earlier connection (150) while the current
+        # link runs at 23; an oversized write then fails with GATT error 133.
+        self.chunk_size = chunk_size_for_mtu(DEFAULT_MTU)
+        _LOGGER.debug("BrizLabs %s connected, reported mtu=%s chunk=%s", self.address,
+                      getattr(client, "mtu_size", None), self.chunk_size)
+
+    @staticmethod
+    async def _close(client):
+        if client.is_connected:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    async def _disconnect(self):
+        client, self.client, self.write_char = self.client, None, None
+        if client is not None:
+            await self._close(client)
+            _LOGGER.debug("BrizLabs %s disconnected", self.address)
+
+    def _cancel_idle(self):
+        if self.idle_handle is not None:
+            self.idle_handle.cancel()
+            self.idle_handle = None
+
+    def _schedule_idle_disconnect(self):
+        self._cancel_idle()
+        self.idle_handle = asyncio.get_running_loop().call_later(
+            self.idle_timeout, self._idle_expired)
+
+    def _idle_expired(self):
+        self.idle_handle = None
+        self.idle_task = asyncio.ensure_future(self._idle_disconnect())
+
+    async def _idle_disconnect(self):
+        async with self.lock:
+            if self.idle_handle is None:  # no command arrived while waiting for the lock
+                await self._disconnect()
+
+    async def _write(self, message):
+        for packet in encode(message, self.chunk_size):
+            _LOGGER.debug("BrizLabs %s write %s", self.address, packet.hex())
+            await self.client.write_gatt_char(self.write_char, packet, response=True)
+            await asyncio.sleep(0.03)
 
     async def send(self, properties=None):
-        if not self.client or not self.client.is_connected:
-            raise ConnectionError(f"BrizLabs {self.address} is disconnected")
+        """Connect if needed, write one message, and disconnect after a quiet spell."""
         message = {
             "msgId": uuid.uuid4().hex[:16],
             "ts": int(time.time()),
@@ -219,19 +270,37 @@ class BrizlabsDevice:
             "type": "thing.property.set" if properties is not None else "thing.property.get",
         }
         async with self.lock:
+            self._cancel_idle()
             entry = None
-            if properties is not None:
-                entry = dict(properties)
-                self.pending = self.pending[-4:] + [entry]
             try:
-                for packet in encode(message, self.chunk_size):
-                    _LOGGER.debug("BrizLabs %s write %s", self.address, packet.hex())
-                    await self.client.write_gatt_char(self.write_char, packet, response=True)
-                    await asyncio.sleep(0.03)
-            except Exception:
+                reused = self.connected
+                if not reused:
+                    await self._connect()
+                if properties is not None:
+                    entry = dict(properties)
+                    self.pending = self.pending[-4:] + [entry]
+                try:
+                    await self._write(message)
+                except Exception as exc:
+                    if not reused:
+                        raise
+                    # The kept link may have gone stale since the last command.
+                    _LOGGER.debug("BrizLabs %s reconnecting after: %s", self.address, exc)
+                    await self._disconnect()
+                    await self._connect()
+                    if entry is not None:
+                        self.pending.append(entry)
+                    await self._write(message)
+            except Exception as exc:
                 if entry is not None and entry in self.pending:
                     self.pending.remove(entry)
+                await self._disconnect()
+                if isinstance(exc, DeviceNotFound):
+                    raise ConnectionError(str(exc)) from exc
                 raise
+            finally:
+                if self.connected:
+                    self._schedule_idle_disconnect()
             if entry is not None:
                 # Every frame was written with a response, so the lights have
                 # the set. Their acknowledgement can be late or lost on a weak
