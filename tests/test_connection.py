@@ -78,9 +78,10 @@ async def test_connects_through_home_assistant_bluetooth(monkeypatch):
     assert client.disconnects == 1
 
 
-async def test_small_mtu_connection_writes_fit_in_20_bytes(monkeypatch):
+async def test_writes_fit_in_20_bytes_even_when_reported_mtu_is_stale(monkeypatch):
+    # bleak_esphome can report a cached MTU (150) while the live link is at 23.
     client = FakeClient()
-    client.mtu_size = 23
+    client.mtu_size = 150
     patch_bluetooth(monkeypatch, SimpleNamespace(address=ADDRESS), client)
     device = integ.BrizlabsDevice(SimpleNamespace(), ADDRESS)
     task = asyncio.ensure_future(device.run())

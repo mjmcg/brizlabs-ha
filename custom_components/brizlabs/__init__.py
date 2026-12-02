@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 
 from . import scenes
 from .const import DOMAIN, NOTIFY_UUID, WRITE_UUID
-from .protocol import MAX_CHUNK, Decoder, chunk_size_for_mtu, encode
+from .protocol import DEFAULT_MTU, Decoder, chunk_size_for_mtu, encode
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["light", "number", "select"]
@@ -92,7 +92,7 @@ class BrizlabsDevice:
         self.task = None
         self.stop = asyncio.Event()
         self.last_error = None
-        self.chunk_size = MAX_CHUNK
+        self.chunk_size = chunk_size_for_mtu(DEFAULT_MTU)
 
     def subscribe(self, callback):
         self.listeners.add(callback)
@@ -137,10 +137,13 @@ class BrizlabsDevice:
                         self.hass, self.address, connectable=True) or ble_device)
                 self.client = client
                 self.decoder = Decoder()
-                # ESPHome proxies often connect at the default MTU of 23 (20-byte
-                # writes), so frames are sized to fit one write each.
-                self.chunk_size = chunk_size_for_mtu(getattr(client, "mtu_size", None))
-                _LOGGER.debug("BrizLabs %s connected, mtu=%s chunk=%s", self.address,
+                # Frames are always sized for the default MTU of 23 (20-byte
+                # writes), which every link supports. Through an ESPHome proxy,
+                # mtu_size can be a cached value from an earlier connection
+                # (150) while the current link runs at 23; an oversized write
+                # then fails with GATT error 133 and the link drops.
+                self.chunk_size = chunk_size_for_mtu(DEFAULT_MTU)
+                _LOGGER.debug("BrizLabs %s connected, reported mtu=%s chunk=%s", self.address,
                               getattr(client, "mtu_size", None), self.chunk_size)
                 self.write_char = client.services.get_characteristic(WRITE_UUID)
                 notify_char = client.services.get_characteristic(NOTIFY_UUID)
