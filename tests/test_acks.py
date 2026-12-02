@@ -39,6 +39,19 @@ async def test_captured_ack_applies_the_set():
     assert device.pending == []
 
 
+async def test_captured_typed_ack_applies_the_set():
+    # Same light after a power-cycle: the acknowledgement also has a type.
+    typed = bytes.fromhex(
+        "ff01000000010041417b227473223a37383336372c22636f6465223a302c226d7367223a"
+        "227377697463685f6c6564222c2274797065223a2270726f70657274795f7265706f7274227def")
+    device, updates = connected_device()
+    await device.send({"switch_led": True})
+    for i in range(0, len(typed), 20):
+        device.notification(None, typed[i:i + 20])
+    assert device.values == {"switch_led": True}
+    assert updates == [{"switch_led": True}]
+
+
 async def test_ack_applies_every_property_of_the_set():
     device, _ = connected_device()
     await device.send({"switch_led": True, "bright_value": 40, "work_mode": "white"})

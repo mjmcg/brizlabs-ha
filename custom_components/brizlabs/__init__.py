@@ -109,7 +109,9 @@ class BrizlabsDevice:
         changed = False
         for message in self.decoder.feed(data):
             _LOGGER.debug("BrizLabs %s message %s", self.address, message)
-            if "type" not in message and "code" in message:
+            # Acknowledgements carry a code but no data; some also say
+            # "type": "property_report".
+            if "code" in message and "data" not in message:
                 changed |= self._acknowledged(message)
                 continue
             if message.get("type") not in ("thing.property.report", "thing.property.get.response"):
