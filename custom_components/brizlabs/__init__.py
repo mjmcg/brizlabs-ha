@@ -126,10 +126,11 @@ class BrizlabsDevice:
             self.update()
 
     def _acknowledged(self, message) -> bool:
-        """Apply a set the lights acknowledged.
+        """Match an acknowledgement to the oldest set and warn if it was rejected.
 
-        Some lights answer a set with only {"code": 0, "msg": "<property>", ...}
-        instead of a property report, so the sent values become the state.
+        Some lights answer a set with only {"code": 0, "msg": "<property>", ...}.
+        The state was already applied when the set was written, so only a
+        rejection (a non-zero code) matters here.
         """
         if not self.pending:
             return False
@@ -140,13 +141,7 @@ class BrizlabsDevice:
         properties = self.pending.pop(0)
         if message.get("code") != 0:
             _LOGGER.warning("BrizLabs %s rejected %s: %s", self.address, properties, message)
-            return False
-        changed = False
-        for key, value in properties.items():
-            if self.values.get(key) != value:
-                self.values[key] = value
-                changed = True
-        return changed
+        return False
 
     async def run(self):
         while not self.stop.is_set():
@@ -237,6 +232,17 @@ class BrizlabsDevice:
                 if entry is not None and entry in self.pending:
                     self.pending.remove(entry)
                 raise
+            if entry is not None:
+                # Every frame was written with a response, so the lights have
+                # the set. Their acknowledgement can be late or lost on a weak
+                # link, so the sent values become the state now.
+                changed = False
+                for key, value in entry.items():
+                    if self.values.get(key) != value:
+                        self.values[key] = value
+                        changed = True
+                if changed:
+                    self.update()
 
     async def get(self):
         await self.send()
